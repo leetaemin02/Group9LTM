@@ -206,7 +206,16 @@ class GameRoomClusterBridge {
     const clientIds = this.gameRoomManager.getRoomClientIds(roomId);
     for (const cid of clientIds) {
       if (excludeClientId && cid === excludeClientId) continue;
-      this.sendTo(cid, msgString);
+      if (!this._useRedis) {
+        // Chế độ 1 Server (In-Memory): gửi trực tiếp qua socket trong RAM
+        const c = this.clients.get(cid);
+        if (c && c.ws.readyState === 1) {
+          c.ws.send(msgString);
+        }
+      } else {
+        // Chế độ Đa Server (Redis): đi qua sendTo để tự động định tuyến Pub/Sub nếu người chơi ở Server khác
+        this.sendTo(cid, msgString);
+      }
     }
   }
 
@@ -226,6 +235,16 @@ class GameRoomClusterBridge {
   // ─── 4. Các hàm xử lý nghiệp vụ Phòng Game (Hỗ trợ cả Local & Remote) ─────
 
   async handleCreateRoom(client, payload) {
+    // ── Nhánh 1: Chế độ 1 Server (USE_REDIS=false) -> Chạy thuần trên RAM ──
+    if (!this._useRedis) {
+      const result = this.gameRoomManager.createRoom(client, payload);
+      client.state = 'GAME_ROOM';
+      client.gameRoomId = result.room.roomId;
+      this.sendTo(client.clientId, this.serverMsg.gameRoomJoined(result.room));
+      return result;
+    }
+
+    // ── Nhánh 2: Chế độ Đa Server (USE_REDIS=true) -> Lưu danh bạ & mã phòng lên Redis ──
     const result = this.gameRoomManager.createRoom(client, payload);
     this.remoteClientRooms.delete(client.clientId);
     client.state = 'GAME_ROOM';
@@ -772,6 +791,132 @@ class GameRoomClusterBridge {
         );
       }
       this.sendTo(clientId, this.serverMsg.reported());
+    }
+  }
+
+  // ─── 6. Điều phối Minigame Nhúng (Chat 1-1 / Nhóm chat) xuyên 2 Server ────
+
+  publishEmbeddedGameCmd(cmd) {
+    if (!this.redisManager || !this.redisManager.enabled || !this.redisManager.isConnected) return false;
+    this.redisManager.publishGroupEvent({
+      kind: 'embedded_game_cmd',
+      ...cmd,
+    }).catch((error) => {
+      console.error('[EmbeddedGame] Failed to publish cross-instance command:', error.message);
+    });
+    return true;
+  }
+
+  handleRemoteEmbeddedGameCmd(event, {
+    embeddedGameManager,
+    closeEmbedded1v1Game,
+    removePlayerFromGroupEmbeddedGame,
+    broadcastToGroup,
+  }) {
+    const {
+      contextKey,
+      contextType,
+      groupId = null,
+      command,
+      clientId,
+      userProfile = null,
+      payload = {},
+      receivedAt = Date.now(),
+    } = event || {};
+    if (!contextKey || !command) return;
+
+    const room = embeddedGameManager.getRoomByContext(contextKey);
+    if (!room) return;
+
+    if (command === 'sync_state') {
+      if (!clientId) return;
+      const snap = embeddedGameManager.buildRoomSnapshot(room);
+      this.sendTo(clientId, this.serverMsg.chatGameState({
+        ...snap,
+        contextType: room.contextType || contextType || '1v1',
+        contextKey: room.contextKey,
+        groupId: room.contextType === 'group' ? room.contextKey.slice('group:'.length) : null,
+        isBotSession: Boolean(room.isBotSession),
+        allowAnyPlayerControl: Boolean(room.allowAnyPlayerControl),
+        closed: false,
+      }));
+      return;
+    }
+
+    if (command === 'join') {
+      if (!clientId || !userProfile) return;
+      const joinRes = embeddedGameManager.joinRoom(userProfile, { roomId: room.roomId });
+      if (!joinRes.ok) {
+        this.sendTo(clientId, this.serverMsg.error(joinRes.code || 'GAME_ROOM_ERROR', joinRes.error));
+        return;
+      }
+      embeddedGameManager.broadcastRoomState(room.roomId, {
+        systemNotice: `🙋 ${joinRes.player.nickname} đã tham gia bàn game (${joinRes.room.playerCount}/${joinRes.room.maxPlayers})!`,
+      });
+      return;
+    }
+
+    if (command === 'leave') {
+      if (!clientId) return;
+      if (room.contextType === 'group' && groupId) {
+        removePlayerFromGroupEmbeddedGame(groupId, clientId);
+      } else if (room.contextType === '1v1') {
+        const chatRoomId = contextKey.slice('chat:'.length);
+        closeEmbedded1v1Game(chatRoomId, {
+          closedByName: payload.closedByName || userProfile?.nickname || null,
+          skipRemoteRelay: true,
+        });
+      }
+      return;
+    }
+
+    if (command === 'select') {
+      const res = embeddedGameManager.selectGame(clientId, payload.gameType);
+      if (!res.ok) {
+        this.sendTo(clientId, this.serverMsg.error('CHAT_GAME_ERROR', res.error));
+      }
+      return;
+    }
+
+    if (command === 'start') {
+      const res = embeddedGameManager.startGame(clientId);
+      if (!res.ok) {
+        this.sendTo(clientId, this.serverMsg.error('CHAT_GAME_ERROR', res.error));
+      }
+      return;
+    }
+
+    if (command === 'action') {
+      const res = embeddedGameManager.handleAction(clientId, payload, { receivedAt });
+      if (!res.ok) {
+        this.sendTo(clientId, this.serverMsg.error('CHAT_GAME_ACTION_ERROR', res.error));
+      }
+      return;
+    }
+
+    if (command === 'close') {
+      if (room.contextType === '1v1') {
+        const chatRoomId = contextKey.slice('chat:'.length);
+        closeEmbedded1v1Game(chatRoomId, {
+          closedByName: payload.closedByName || userProfile?.nickname || null,
+          silent: Boolean(payload.silent),
+          skipRemoteRelay: true,
+        });
+      } else if (room.contextType === 'group' && groupId) {
+        if (room.hostId === clientId) {
+          const hostNick = room.players.get(clientId)?.nickname || userProfile?.nickname || 'Chủ bàn';
+          embeddedGameManager.destroyRoomByContext(contextKey);
+          broadcastToGroup(groupId, this.serverMsg.chatGameState({
+            contextType: 'group',
+            groupId,
+            closed: true,
+            closedByName: hostNick,
+            systemNotice: `🎮 ${hostNick} đã đóng bàn game trong nhóm.`,
+          }));
+        } else if (room.players.has(clientId)) {
+          removePlayerFromGroupEmbeddedGame(groupId, clientId);
+        }
+      }
     }
   }
 }

@@ -58,6 +58,7 @@ const caroStore = require('./redis/caroStore');
 const ResumeSessionManager = require('./redis/resumeSession');
 const { addViolation, getBanRemaining, instantBan } = require('./redis/violationStore');
 const { GameRoomClusterBridge } = require('./redis/gameRoomStore');
+const { PairClusterBridge } = require('./redis/pairStore');
 
 const { checkContent, maskProfanity, MODERATION_ACTIONS } = require('./contentFilter');
 const { analyzeLinkSafety } = require('./linkSafety');
@@ -852,6 +853,19 @@ const matchmaker = new Matchmaker({
   isBlocked: (entry1, entry2) => moderation.isBlocked(entry1, entry2),
 });
 
+const pairCluster = new PairClusterBridge({
+  connectionManager,
+  roomManager,
+  redisManager,
+  resumeSessionManager,
+  matchmaker,
+  clients,
+  sendTo,
+  serverMsg,
+  leaveGroupSession: (cid, opts) => leaveGroupSession(cid, opts),
+  leaveGameRoomSession: (cid, opts) => leaveGameRoomSession(cid, opts),
+});
+
 // ─── Hàm tiện ích ──────────────────────────────────────────────────────────
 
 /**
@@ -897,7 +911,7 @@ function handleRemoteRoomLeft({ clientId, partnerId, reason, sourceInstanceId })
 
   cleanupCaroGame(roomId);
   closeEmbedded1v1Game(roomId, { silent: true });
-  connectionManager.cleanupRoomSession(roomId);
+  pairCluster.cleanupRoomSession(roomId);
   cleanupResumeSession(partnerId);
 
   roomManager.removeClient(partnerId);
@@ -944,6 +958,12 @@ function handleRemoteGroupEvent(event) {
     gameRoomCluster.handleIncomingRpc(event);
     return;
   }
+  if (event.kind === 'pair_cluster_event') {
+    pairCluster.handleIncomingPairEvent(event).catch((err) => {
+      console.error('[PairStore] handleIncomingPairEvent error:', err.message);
+    });
+    return;
+  }
   if (event.targetClientId) {
     const c = clients.get(event.targetClientId);
     if (c && c.ws.readyState === 1) {
@@ -957,119 +977,32 @@ function handleRemoteGroupEvent(event) {
 }
 
 function publishEmbeddedGameCmd(cmd) {
-  if (!redisManager.enabled || !redisManager.isConnected) return false;
-  redisManager.publishGroupEvent({
-    kind: 'embedded_game_cmd',
-    ...cmd,
-  }).catch((error) => {
-    console.error('[EmbeddedGame] Failed to publish cross-instance command:', error.message);
-  });
-  return true;
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> publishEmbeddedGameCmd()]
+  // Cách xử lý cũ:
+  //   if (!redisManager.enabled || !redisManager.isConnected) return false;
+  //   redisManager.publishGroupEvent({ kind: 'embedded_game_cmd', ...cmd });
+  //   return true;
+  // Cách xử lý mới: Tách phần phát lệnh Redis của Minigame nhúng sang gameRoomStore.js.
+  // Khi chạy 1 server (USE_REDIS=false), hàm này trả về false và chạy hoàn toàn trên RAM.
+  // ═══════════════════════════════════════════════════════════════════════════
+  return gameRoomCluster.publishEmbeddedGameCmd(cmd);
 }
 
 function handleRemoteEmbeddedGameCmd(event) {
-  const {
-    contextKey,
-    contextType,
-    groupId = null,
-    command,
-    clientId,
-    userProfile = null,
-    payload = {},
-    receivedAt = Date.now(),
-  } = event || {};
-  if (!contextKey || !command) return;
-
-  const room = embeddedGameManager.getRoomByContext(contextKey);
-  if (!room) return;
-
-  if (command === 'sync_state') {
-    if (!clientId) return;
-    const snap = embeddedGameManager.buildRoomSnapshot(room);
-    sendTo(clientId, serverMsg.chatGameState({
-      ...snap,
-      contextType: room.contextType || contextType || '1v1',
-      contextKey: room.contextKey,
-      groupId: room.contextType === 'group' ? room.contextKey.slice('group:'.length) : null,
-      isBotSession: Boolean(room.isBotSession),
-      allowAnyPlayerControl: Boolean(room.allowAnyPlayerControl),
-      closed: false,
-    }));
-    return;
-  }
-
-  if (command === 'join') {
-    if (!clientId || !userProfile) return;
-    const joinRes = embeddedGameManager.joinRoom(userProfile, { roomId: room.roomId });
-    if (!joinRes.ok) {
-      sendTo(clientId, serverMsg.error(joinRes.code || 'GAME_ROOM_ERROR', joinRes.error));
-      return;
-    }
-    embeddedGameManager.broadcastRoomState(room.roomId, {
-      systemNotice: `🙋 ${joinRes.player.nickname} đã tham gia bàn game (${joinRes.room.playerCount}/${joinRes.room.maxPlayers})!`,
-    });
-    return;
-  }
-
-  if (command === 'leave') {
-    if (!clientId) return;
-    if (room.contextType === 'group' && groupId) {
-      removePlayerFromGroupEmbeddedGame(groupId, clientId);
-    } else if (room.contextType === '1v1') {
-      const chatRoomId = contextKey.slice('chat:'.length);
-      closeEmbedded1v1Game(chatRoomId, { closedByName: payload.closedByName || userProfile?.nickname || null });
-    }
-    return;
-  }
-
-  if (command === 'select') {
-    const res = embeddedGameManager.selectGame(clientId, payload.gameType);
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('CHAT_GAME_ERROR', res.error));
-    }
-    return;
-  }
-
-  if (command === 'start') {
-    const res = embeddedGameManager.startGame(clientId);
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('CHAT_GAME_ERROR', res.error));
-    }
-    return;
-  }
-
-  if (command === 'action') {
-    const res = embeddedGameManager.handleAction(clientId, payload, { receivedAt });
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('CHAT_GAME_ACTION_ERROR', res.error));
-    }
-    return;
-  }
-
-  if (command === 'close') {
-    if (room.contextType === '1v1') {
-      const chatRoomId = contextKey.slice('chat:'.length);
-      closeEmbedded1v1Game(chatRoomId, {
-        closedByName: payload.closedByName || userProfile?.nickname || null,
-        silent: Boolean(payload.silent),
-        skipRemoteRelay: true,
-      });
-    } else if (room.contextType === 'group' && groupId) {
-      if (room.hostId === clientId) {
-        const hostNick = room.players.get(clientId)?.nickname || userProfile?.nickname || 'Chủ bàn';
-        embeddedGameManager.destroyRoomByContext(contextKey);
-        broadcastToGroup(groupId, serverMsg.chatGameState({
-          contextType: 'group',
-          groupId,
-          closed: true,
-          closedByName: hostNick,
-          systemNotice: `🎮 ${hostNick} đã đóng bàn game trong nhóm.`,
-        }));
-      } else if (room.players.has(clientId)) {
-        removePlayerFromGroupEmbeddedGame(groupId, clientId);
-      }
-    }
-  }
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleRemoteEmbeddedGameCmd()]
+  // Cách xử lý cũ: Xử lý trực tiếp các lệnh sync_state, join, leave, select, start,
+  // action, close nhận từ Redis Pub/Sub ngay trong server.js.
+  // Cách xử lý mới: Đóng gói toàn bộ logic đồng bộ Redis của Minigame 1-1 & Nhóm
+  // vào backend/redis/gameRoomStore.js để tách biệt rõ bản 1 Server và bản 2 Server.
+  // ═══════════════════════════════════════════════════════════════════════════
+  return gameRoomCluster.handleRemoteEmbeddedGameCmd(event, {
+    embeddedGameManager,
+    closeEmbedded1v1Game,
+    removePlayerFromGroupEmbeddedGame,
+    broadcastToGroup,
+  });
 }
 
 function broadcastToGroup(groupId, msgString, excludeClientId = null) {
@@ -1815,21 +1748,12 @@ function sendActiveGroupGameIfAny(groupId, clientId) {
 // ─── Tiện ích Giữ kết nối ẩn danh 2 chiều & Mã hẹn gặp lại (1-1) ──────────
 
 function findOnlineClientForPairSlot(pair, targetSlot, excludeClientId = null) {
-  if (!pair || !pair.slots || !pair.slots[targetSlot]) return null;
-  const deviceKey = pair.slots[targetSlot].deviceKey;
-  let fallback = null;
-  for (const c of clients.values()) {
-    if (excludeClientId && c.clientId === excludeClientId) continue;
-    if (c.ws.readyState !== 1) continue;
-    const hasSyncedSlot = Array.isArray(c.syncedPairLinks)
-      && c.syncedPairLinks.some((l) => l.pairId === pair.pairId && l.mySlot === targetSlot);
-    const matchesDevice = Boolean(deviceKey && (c.deviceId === deviceKey || c.clientId === deviceKey));
-    if (hasSyncedSlot || matchesDevice) {
-      if (c.state === 'CONNECTED' || c.state === 'PAIR_WAITING') return c;
-      if (!fallback) fallback = c;
-    }
-  }
-  return fallback;
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> findLocalOnlineClientForPairSlot()]
+  // Cách xử lý cũ: Duyệt clients.values() trên 1 server.
+  // Cách xử lý mới: Hỗ trợ cả chế độ 1 Server (RAM) và Đa Server (Redis Presence).
+  // ═══════════════════════════════════════════════════════════════════════════
+  return pairCluster.findLocalOnlineClientForPairSlot(pair, targetSlot, excludeClientId);
 }
 
 function getPartnerPresenceForPair(pair, otherSlot, myClientId = null) {
@@ -1858,240 +1782,53 @@ function getPartnerPresenceForPair(pair, otherSlot, myClientId = null) {
 }
 
 function leavePairWaiting(clientId) {
-  const client = clients.get(clientId);
-  const removed = connectionManager.clearWaitingByClient(clientId);
-  connectionManager.clearInvitesForClient(clientId);
-  if (client && client.state === 'PAIR_WAITING') {
-    client.state = 'CONNECTED';
-  }
-  if (removed && removed.pairId) {
-    connectionManager._loadPair(removed.pairId, { includeHistory: false })
-      .then((pair) => {
-        if (!pair) return;
-        const otherSlot = removed.slot === 'A' ? 'B' : 'A';
-        const partnerClient = findOnlineClientForPairSlot(pair, otherSlot, clientId);
-        if (partnerClient) {
-          sendTo(partnerClient.clientId, serverMsg.pairPresence({
-            pairId: pair.pairId,
-            partnerOnline: Boolean(clients.has(clientId)),
-            partnerWaitingInPair: false,
-          }));
-        }
-      })
-      .catch(() => {});
-  }
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> leavePairWaiting()]
+  // Cách xử lý cũ (Chỉ xóa waitingSlot trong RAM của server hiện tại):
+  //   const removed = connectionManager.clearWaitingByClient(clientId);
+  //   connectionManager.clearInvitesForClient(clientId);
+  //   if (client && client.state === 'PAIR_WAITING') client.state = 'CONNECTED';
+  //   ...
+  // Cách xử lý mới: Đồng thời xóa trạng thái chờ trên Redis (chat:{pair}:waiting:<pairId>)
+  // và báo presence xuyên Server khi USE_REDIS=true.
+  // ═══════════════════════════════════════════════════════════════════════════
+  return pairCluster.leavePairWaiting(clientId);
 }
 
 async function notifyPairPartnersPresence(client, isOnline) {
-  if (!client || !Array.isArray(client.syncedPairLinks) || client.syncedPairLinks.length === 0) return;
-  for (const link of client.syncedPairLinks) {
-    try {
-      const pair = await connectionManager._loadPair(link.pairId, { includeHistory: false });
-      if (!pair) continue;
-      const otherSlot = link.mySlot === 'A' ? 'B' : 'A';
-      const partnerClient = findOnlineClientForPairSlot(pair, otherSlot, client.clientId);
-      if (partnerClient) {
-        const waiting = connectionManager.getWaitingSlot(pair.pairId);
-        sendTo(partnerClient.clientId, serverMsg.pairPresence({
-          pairId: pair.pairId,
-          partnerOnline: Boolean(isOnline),
-          partnerWaitingInPair: Boolean(isOnline && waiting && waiting.clientId === client.clientId),
-        }));
-      }
-    } catch (_) {
-      // Bỏ qua lỗi phụ khi gửi presence
-    }
-  }
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> notifyPairPartnersPresence()]
+  // Cách xử lý cũ: Chỉ tìm đối phương trong RAM của server hiện tại.
+  // Cách xử lý mới: Cập nhật presence lên Redis và báo cho đối phương ở cả Server khác.
+  // ═══════════════════════════════════════════════════════════════════════════
+  return pairCluster.notifyPairPartnersPresence(client, isOnline);
 }
 
 async function startKeptPairChat(pair, clientA, clientB) {
-  if (!pair || !clientA || !clientB) return;
-
-  // Dọn trạng thái chờ / hàng đợi trước khi mở phòng 1-1
-  for (const c of [clientA, clientB]) {
-    if (c.soloHintTimer) {
-      clearTimeout(c.soloHintTimer);
-      c.soloHintTimer = null;
-    }
-    if (c.state === 'WAITING') matchmaker.dequeue(c.clientId);
-    if (c.state === 'PAIR_WAITING') connectionManager.clearWaitingByClient(c.clientId);
-    if (c.state === 'GROUP_CHATTING') {
-      await leaveGroupSession(c.clientId, { silent: true });
-    } else if (c.state === 'GAME_ROOM') {
-      leaveGameRoomSession(c.clientId, { silent: true });
-    }
-  }
-  connectionManager.clearWaitingPair(pair.pairId);
-  connectionManager.clearInvitesForClient(clientA.clientId);
-  connectionManager.clearInvitesForClient(clientB.clientId);
-
-  if (!clients.has(clientA.clientId) || !clients.has(clientB.clientId)) return;
-
-  // Cập nhật thông tin hiển thị mới nhất cho cả 2 slot
-  await connectionManager.updateSlotProfile(pair, 'A', clientA);
-  await connectionManager.updateSlotProfile(pair, 'B', clientB);
-
-  const freshPair = (await connectionManager._loadPair(pair.pairId, { includeHistory: true })) || pair;
-  const roomId = roomManager.createRoom(clientA.clientId, clientB.clientId, false, null);
-  connectionManager.initRoomSession(roomId, clientA.clientId, clientB.clientId, freshPair);
-
-  const tokenA = resumeSessionManager.createSession(clientA.clientId, roomId);
-  const tokenB = resumeSessionManager.createSession(clientB.clientId, roomId);
-  if (tokenA) sendTo(clientA.clientId, JSON.stringify({ type: 'resume_token', payload: { token: tokenA } }));
-  if (tokenB) sendTo(clientB.clientId, JSON.stringify({ type: 'resume_token', payload: { token: tokenB } }));
-
-  clientA.state = 'CHATTING';
-  clientB.state = 'CHATTING';
-
-  const passA = connectionManager.buildPassForSlot(freshPair, 'A');
-  const passB = connectionManager.buildPassForSlot(freshPair, 'B');
-  sendTo(clientA.clientId, serverMsg.pairKeepPass(passA));
-  sendTo(clientB.clientId, serverMsg.pairKeepPass(passB));
-
-  const commonInterests = (clientA.interests || []).filter((tag) => (clientB.interests || []).includes(tag));
-  const historyA = connectionManager.formatHistoryForSlot(freshPair, 'A');
-  const historyB = connectionManager.formatHistoryForSlot(freshPair, 'B');
-
-  sendTo(clientA.clientId, serverMsg.matchFound(
-    clientB.nickname || freshPair.slots.B.nickname,
-    commonInterests,
-    clientB.mood || freshPair.slots.B.mood,
-    false,
-    {
-      partnerAvatar: clientB.avatar || freshPair.slots.B.avatar || '🦊',
-      keptPair: {
-        pairId: freshPair.pairId,
-        pairCode: freshPair.pairCode,
-        mySlot: 'A',
-        myKeepVote: true,
-        partnerKeepVote: true,
-        isKept: true,
-        historyCount: historyA.length,
-      },
-      history: historyA,
-    }
-  ));
-
-  sendTo(clientB.clientId, serverMsg.matchFound(
-    clientA.nickname || freshPair.slots.A.nickname,
-    commonInterests,
-    clientA.mood || freshPair.slots.A.mood,
-    false,
-    {
-      partnerAvatar: clientA.avatar || freshPair.slots.A.avatar || '🦊',
-      keptPair: {
-        pairId: freshPair.pairId,
-        pairCode: freshPair.pairCode,
-        mySlot: 'B',
-        myKeepVote: true,
-        partnerKeepVote: true,
-        isKept: true,
-        historyCount: historyB.length,
-      },
-      history: historyB,
-    }
-  ));
-
-  console.log(`[Connection] ★ Reconnected kept pair ${freshPair.pairCode}: ${clientA.nickname} ↔ ${clientB.nickname} (restored ${historyA.length} msgs)`);
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> startKeptPairChat()]
+  // Cách xử lý cũ (Yêu cầu cả clientA và clientB đều phải nằm trong clients Map của 1 server):
+  //   if (!clients.has(clientA.clientId) || !clients.has(clientB.clientId)) return;
+  //   const roomId = roomManager.createRoom(clientA.clientId, clientB.clientId, false, null);
+  //   ...
+  // Cách xử lý mới: Nếu cả 2 ở cùng 1 server thì chạy nguyên bản trên RAM; nếu 1 người
+  // ở chat1 và 1 người ở chat2 thì tự động phát sự kiện Redis mở phòng chung (sharedRoomId)
+  // và nạp lại 40 tin nhắn kỷ niệm cho cả 2 bên!
+  // ═══════════════════════════════════════════════════════════════════════════
+  return pairCluster.startKeptPairChat(pair, clientA, clientB);
 }
 
 async function initiatePairReconnect(clientId, pair, slot, otherSlot, { issuedPass = null } = {}) {
-  const client = clients.get(clientId);
-  if (!client) return;
-
-  if (client.state === 'CHATTING') {
-    sendTo(clientId, serverMsg.error(ERROR_CODES.ALREADY_CHATTING, 'Hãy rời cuộc trò chuyện 1-1 hiện tại trước khi kết nối lại.'));
-    return;
-  }
-  if (connectionManager.getActiveRoomForPair(pair.pairId)) {
-    sendTo(clientId, serverMsg.error('PAIR_ALREADY_ACTIVE', 'Phòng hẹn của kết nối này hiện đang có đủ 2 người trò chuyện.'));
-    return;
-  }
-
-  if (client.state === 'WAITING') {
-    if (client.soloHintTimer) {
-      clearTimeout(client.soloHintTimer);
-      client.soloHintTimer = null;
-    }
-    matchmaker.dequeue(clientId);
-    client.state = 'CONNECTED';
-  } else if (client.state === 'GROUP_CHATTING') {
-    await leaveGroupSession(clientId, { silent: true });
-    if (clients.get(clientId) !== client) return;
-  } else if (client.state === 'GAME_ROOM') {
-    leaveGameRoomSession(clientId, { silent: true });
-  } else if (client.state === 'PAIR_WAITING') {
-    leavePairWaiting(clientId);
-  }
-
-  await connectionManager.updateSlotProfile(pair, slot, client);
-  if (issuedPass) {
-    sendTo(clientId, serverMsg.pairKeepPass(issuedPass));
-  }
-
-  // Trường hợp 1: Đối phương ĐÃ đợi sẵn trong phòng hẹn -> Ghép ngay tức thì!
-  const waiting = connectionManager.getWaitingSlot(pair.pairId);
-  if (waiting && waiting.slot === otherSlot && waiting.clientId !== clientId) {
-    const waitingClient = clients.get(waiting.clientId);
-    if (waitingClient && waitingClient.ws.readyState === 1) {
-      const clientA = slot === 'A' ? client : waitingClient;
-      const clientB = slot === 'A' ? waitingClient : client;
-      await startKeptPairChat(pair, clientA, clientB);
-      return;
-    }
-    connectionManager.clearWaitingPair(pair.pairId);
-  }
-
-  // Trường hợp 2: Vào phòng hẹn chờ riêng & gửi lời mời nếu đối phương đang online
-  connectionManager.setWaitingSlot(pair.pairId, {
-    clientId,
-    slot,
-    nickname: client.nickname || pair.slots[slot].nickname,
-    avatar: client.avatar || pair.slots[slot].avatar || '🦊',
-  });
-  client.state = 'PAIR_WAITING';
-
-  const presence = getPartnerPresenceForPair(pair, otherSlot, clientId);
-  let invitedPartner = false;
-  if (presence.partnerClient) {
-    const invite = connectionManager.createInvite({
-      pairId: pair.pairId,
-      fromClientId: clientId,
-      fromSlot: slot,
-      toClientId: presence.partnerClient.clientId,
-      toSlot: otherSlot,
-    });
-    sendTo(presence.partnerClient.clientId, serverMsg.pairInvite({
-      inviteId: invite.inviteId,
-      pairId: pair.pairId,
-      pairCode: pair.pairCode,
-      fromNickname: client.nickname || pair.slots[slot].nickname,
-      fromAvatar: client.avatar || pair.slots[slot].avatar || '🦊',
-      historyCount: pair.history ? pair.history.length : 0,
-    }));
-    sendTo(presence.partnerClient.clientId, serverMsg.pairPresence({
-      pairId: pair.pairId,
-      partnerOnline: true,
-      partnerWaitingInPair: true,
-    }));
-    invitedPartner = true;
-  }
-
-  const partnerSlot = pair.slots[otherSlot];
-  const history = connectionManager.formatHistoryForSlot(pair, slot);
-
-  sendTo(clientId, serverMsg.pairWaiting({
-    pairId: pair.pairId,
-    pairCode: pair.pairCode,
-    partnerNickname: partnerSlot.nickname,
-    partnerAvatar: partnerSlot.avatar || '🦊',
-    partnerOnline: Boolean(presence.online),
-    invitedPartner,
-    history,
-    message: invitedPartner
-      ? `💛 Đã gửi lời mời gặp lại đến ${partnerSlot.nickname}! Đang chờ bạn ấy bấm chấp nhận…`
-      : `⏳ ${partnerSlot.nickname} hiện chưa online. Phòng hẹn đang mở (Mã: ${pair.pairCode}) — khi bạn ấy vào lại hoặc nhập mã, hai bạn sẽ tự động kết nối ngay!`,
-  }));
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> initiatePairReconnect()]
+  // Cách xử lý cũ (Chỉ kiểm tra connectionManager.getWaitingSlot trong RAM của 1 server):
+  //   const waiting = connectionManager.getWaitingSlot(pair.pairId);
+  //   if (waiting && waiting.slot === otherSlot) { await startKeptPairChat(...); }
+  //   else { connectionManager.setWaitingSlot(...); }
+  // Cách xử lý mới: Kiểm tra cả phòng hẹn chờ trên Redis (chat:{pair}:waiting:<pairId>)
+  // để khi 2 người nhập mã CHAT-XXXX-XXXX ở 2 Server khác nhau sẽ tự động gặp nhau ngay!
+  // ═══════════════════════════════════════════════════════════════════════════
+  return pairCluster.initiatePairReconnect(clientId, pair, slot, otherSlot, { issuedPass });
 }
 
 // ─── Xử lý ghép cặp thành công ────────────────────────────────────────────
@@ -2143,7 +1880,12 @@ function handleMatchFound(entry1, entry2, commonInterests, sharedRoomId = null) 
       }],
     ]);
   }
-  connectionManager.initRoomSession(roomId, entry1.clientId, entry2.clientId, null);
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> initRoomSession()]
+  // Cách xử lý cũ: connectionManager.initRoomSession(roomId, entry1.clientId, entry2.clientId, null);
+  // Cách xử lý mới: Khởi tạo cả trong RAM (bản 1 server) lẫn trên Redis (bản 2 server).
+  // ═══════════════════════════════════════════════════════════════════════════
+  pairCluster.initRoomSession(roomId, entry1.clientId, entry2.clientId, null);
 
   // Cấp Resume Token riêng cho từng người trong phòng
   const token1 = client1
@@ -2236,7 +1978,7 @@ function startSoloSession(clientId) {
   if (client.state === 'CHATTING') {
     const oldRoomId = roomManager.getRoomId(clientId);
     closeEmbedded1v1Game(oldRoomId, { closedByName: client.nickname });
-    connectionManager.cleanupRoomSession(oldRoomId);
+    pairCluster.cleanupRoomSession(oldRoomId);
     roomManager.removeClient(clientId);
   } else if (client.state === 'GROUP_CHATTING') {
     leaveGroupSession(clientId, { silent: true }).catch((error) => {
@@ -3014,7 +2756,13 @@ const messageHandlers = {
       : null;
     const activeChatRoomId = roomManager.getRoomId(clientId);
     if (activeChatRoomId) {
-      connectionManager.recordRoomMessage(activeChatRoomId, clientId, {
+      // ═══════════════════════════════════════════════════════════════════════
+      // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> recordRoomMessage()]
+      // Cách xử lý cũ: connectionManager.recordRoomMessage(activeChatRoomId, clientId, { ... });
+      // Cách xử lý mới: Khi USE_REDIS=false thì lưu vào recentBuffer trong RAM;
+      // khi USE_REDIS=true thì đẩy vào danh sách Redis để cả 2 server gom chung 40 tin!
+      // ═══════════════════════════════════════════════════════════════════════
+      pairCluster.recordRoomMessage(activeChatRoomId, clientId, {
         type: 'message',
         text: payload.text,
         linkSafety: messageLinkSafety,
@@ -3138,7 +2886,7 @@ const messageHandlers = {
       const timestamp = new Date().toISOString();
       const attachRoomId = roomManager.getRoomId(clientId);
       if (attachRoomId) {
-        connectionManager.recordRoomMessage(attachRoomId, clientId, {
+        pairCluster.recordRoomMessage(attachRoomId, clientId, {
           type: 'attachment',
           attachment,
           timestamp,
@@ -3344,7 +3092,7 @@ const messageHandlers = {
 
     const voiceRoomId = roomManager.getRoomId(clientId);
     if (voiceRoomId) {
-      connectionManager.recordRoomMessage(voiceRoomId, clientId, {
+      pairCluster.recordRoomMessage(voiceRoomId, clientId, {
         type: 'voice',
         voiceId: payload.voiceId,
         url: payload.url,
@@ -3486,7 +3234,7 @@ const messageHandlers = {
 
     const memeRoomId = roomManager.getRoomId(clientId);
     if (memeRoomId) {
-      connectionManager.recordRoomMessage(memeRoomId, clientId, {
+      pairCluster.recordRoomMessage(memeRoomId, clientId, {
         type: 'meme',
         url: payload.url,
         title: payload.title,
@@ -3563,7 +3311,7 @@ const messageHandlers = {
     const partnerId = roomManager.getPartnerId(clientId);
 
     closeEmbedded1v1Game(roomBeforeCheck, { silent: true });
-    connectionManager.cleanupRoomSession(roomBeforeCheck);
+    pairCluster.cleanupRoomSession(roomBeforeCheck);
     cleanupResumeSession(clientId);
     cleanupResumeSession(partnerId);
 
@@ -3631,7 +3379,7 @@ const messageHandlers = {
     const partnerId = roomManager.getPartnerId(clientId);
 
     closeEmbedded1v1Game(leaveRoomId, { silent: true });
-    connectionManager.cleanupRoomSession(leaveRoomId);
+    pairCluster.cleanupRoomSession(leaveRoomId);
     // Thu hồi token của cả hai người
     cleanupResumeSession(clientId);
     cleanupResumeSession(partnerId);
@@ -3690,14 +3438,13 @@ const messageHandlers = {
     const reportRoomId = roomManager.getRoomId(clientId);
     closeEmbedded1v1Game(reportRoomId, { silent: true });
     // Nếu 2 người từng "Giữ kết nối", báo cáo sẽ tự động xóa vĩnh viễn kết nối đó ở cả 2 phía!
-    const reportPairSess = connectionManager.getRoomSession(reportRoomId);
-    if (reportPairSess && reportPairSess.pairId) {
-      const removedPairId = reportPairSess.pairId;
+    const removedPairId = await pairCluster.getActivePairIdForRoom(reportRoomId);
+    if (removedPairId) {
       connectionManager.removePairById(removedPairId).catch(() => {});
       sendTo(clientId, serverMsg.pairRemoved(removedPairId, 'Đã hủy Giữ kết nối sau khi báo cáo vi phạm.'));
       sendTo(partnerId, serverMsg.pairRemoved(removedPairId, 'Kết nối đã bị hủy.'));
     }
-    connectionManager.cleanupRoomSession(reportRoomId);
+    pairCluster.cleanupRoomSession(reportRoomId);
     // Thu hồi token và hủy timer reconnect của cả hai
     cleanupResumeSession(clientId);
     cleanupResumeSession(partnerId);
@@ -5264,130 +5011,29 @@ const messageHandlers = {
   // ══════════════════════════════════════════════════════════════════════════
 
   async [CLIENT_TYPES.PAIR_VOTE_KEEP](clientId, payload) {
-    const client = clients.get(clientId);
-    if (!client || client.state !== 'CHATTING') {
-      sendTo(clientId, serverMsg.error(ERROR_CODES.NOT_IN_ROOM, 'Bạn chưa ở trong cuộc trò chuyện 1-1.'));
-      return;
-    }
-    if (roomManager.isBotRoom(clientId)) {
-      sendTo(clientId, serverMsg.error('PAIR_BOT_UNSUPPORTED', 'Bạn luôn có thể gặp lại Lumi bất cứ lúc nào từ Trang chủ nhé!'));
-      return;
-    }
-
-    const roomId = roomManager.getRoomId(clientId);
-    const partnerId = roomManager.getPartnerId(clientId);
-    const partnerClient = partnerId ? clients.get(partnerId) : null;
-    if (!roomId || !partnerId || !partnerClient) {
-      sendTo(clientId, serverMsg.error(ERROR_CODES.NOT_IN_ROOM, 'Đối phương hiện không còn trực tuyến trong phòng.'));
-      return;
-    }
-
-    let result;
-    try {
-      result = await connectionManager.setKeepVote(roomId, client, partnerClient, payload.keep);
-    } catch (error) {
-      console.error('[Connection] setKeepVote error:', error.message);
-      sendTo(clientId, serverMsg.error('PAIR_UNAVAILABLE', 'Không thể cập nhật Giữ kết nối lúc này. Vui lòng thử lại.'));
-      return;
-    }
-
-    if (!result.ok) {
-      sendTo(clientId, serverMsg.error('PAIR_ERROR', result.error || 'Không thể cập nhật Giữ kết nối.'));
-      return;
-    }
-
-    // Nếu vừa hủy kết nối đã giữ -> xóa ở cả 2 bên
-    if (result.justCancelled) {
-      sendTo(clientId, serverMsg.pairRemoved(result.cancelledPairId, 'Bạn đã hủy Giữ kết nối này.'));
-      sendTo(partnerId, serverMsg.pairRemoved(result.cancelledPairId, `${client.nickname} đã hủy Giữ kết nối này.`));
-      sendTo(clientId, serverMsg.pairKeepUpdated({
-        myVote: false,
-        partnerVote: false,
-        keepCount: 0,
-        isKept: false,
-        justActivated: false,
-        justCancelled: true,
-        actorNickname: client.nickname,
-        pairId: null,
-        pairCode: null,
-      }));
-      sendTo(partnerId, serverMsg.pairKeepUpdated({
-        myVote: false,
-        partnerVote: false,
-        keepCount: 0,
-        isKept: false,
-        justActivated: false,
-        justCancelled: true,
-        actorNickname: client.nickname,
-        pairId: null,
-        pairCode: null,
-      }));
-      return;
-    }
-
-    // Nếu cả 2 vừa đồng ý (2/2) -> cấp thẻ kết nối + mã hẹn gặp lại cho từng bên!
-    if (result.justActivated && Array.isArray(result.passes)) {
-      for (const item of result.passes) {
-        sendTo(item.clientId, serverMsg.pairKeepPass(item.pass));
-      }
-    }
-
-    const pairId = result.pair ? result.pair.pairId : null;
-    const pairCode = result.pair ? result.pair.pairCode : null;
-    const historyCount = result.pair && Array.isArray(result.pair.history) ? result.pair.history.length : 0;
-
-    // Gửi trạng thái cá nhân hóa cho người bấm
-    sendTo(clientId, serverMsg.pairKeepUpdated({
-      myVote: result.voterVote,
-      partnerVote: result.partnerVote,
-      keepCount: result.keepCount,
-      isKept: result.isKept,
-      justActivated: result.justActivated,
-      justCancelled: false,
-      actorIsMe: true,
-      actorNickname: client.nickname,
-      partnerNickname: partnerClient.nickname,
-      pairId,
-      pairCode,
-      historyCount,
-    }));
-
-    // Gửi trạng thái cá nhân hóa cho đối phương
-    sendTo(partnerId, serverMsg.pairKeepUpdated({
-      myVote: result.partnerVote,
-      partnerVote: result.voterVote,
-      keepCount: result.keepCount,
-      isKept: result.isKept,
-      justActivated: result.justActivated,
-      justCancelled: false,
-      actorIsMe: false,
-      actorNickname: client.nickname,
-      partnerNickname: client.nickname,
-      pairId,
-      pairCode,
-      historyCount,
-    }));
+    // ═════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> handleVoteKeep()]
+    // Cách xử lý cũ (Tìm partnerClient trong clients Map của 1 server):
+    //   const partnerClient = partnerId ? clients.get(partnerId) : null;
+    //   if (!roomId || !partnerId || !partnerClient) { sendTo(clientId, serverMsg.error(...)); return; }
+    //   result = await connectionManager.setKeepVote(roomId, client, partnerClient, payload.keep);
+    //   ... (gửi pairKeepPass & pairKeepUpdated cho 2 bên)
+    // Cách xử lý mới: Nếu USE_REDIS=false thì gọi connectionManager.setKeepVote trên RAM như cũ;
+    // nếu USE_REDIS=true thì đồng bộ phiếu bầu 2/2 và gom 40 tin nhắn của cả 2 server trên Redis!
+    // ═════════════════════════════════════════════════════════════════════════
+    return pairCluster.handleVoteKeep(clientId, payload.keep);
   },
 
   async [CLIENT_TYPES.PAIR_SYNC](clientId, payload) {
-    const client = clients.get(clientId);
-    if (!client) return;
-
-    try {
-      const { connections, expiredPairIds } = await connectionManager.syncSavedPairs(
-        payload.passes,
-        (pair, otherSlot) => getPartnerPresenceForPair(pair, otherSlot, clientId)
-      );
-
-      client.syncedPairLinks = connections.map((c) => ({ pairId: c.pairId, mySlot: c.mySlot }));
-      sendTo(clientId, serverMsg.pairList(connections, expiredPairIds));
-
-      // Thông báo online tới những người hợp cạ đang trực tuyến
-      notifyPairPartnersPresence(client, true).catch(() => {});
-    } catch (error) {
-      console.error('[Connection] syncSavedPairs error:', error.message);
-      sendTo(clientId, serverMsg.error('PAIR_UNAVAILABLE', 'Không thể đồng bộ danh sách Giữ kết nối lúc này.'));
-    }
+    // ═════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> handlePairSync()]
+    // Cách xử lý cũ (Chỉ kiểm tra trạng thái online của người quen trên 1 server):
+    //   const { connections, expiredPairIds } = await connectionManager.syncSavedPairs(...);
+    //   sendTo(clientId, serverMsg.pairList(connections, expiredPairIds));
+    //   notifyPairPartnersPresence(client, true);
+    // Cách xử lý mới: Đồng bộ trạng thái trực tuyến của người quen ở cả Server khác qua Redis!
+    // ═════════════════════════════════════════════════════════════════════════
+    return pairCluster.handlePairSync(clientId, payload);
   },
 
   async [CLIENT_TYPES.PAIR_RECONNECT](clientId, payload) {
@@ -5452,57 +5098,18 @@ const messageHandlers = {
   },
 
   async [CLIENT_TYPES.PAIR_INVITE_RESPOND](clientId, payload) {
-    const client = clients.get(clientId);
-    if (!client) return;
-
-    const invite = connectionManager.consumeInvite(payload.inviteId);
-    if (!invite || invite.toClientId !== clientId) {
-      sendTo(clientId, serverMsg.error('PAIR_INVITE_EXPIRED', 'Lời mời kết nối lại này đã hết hạn.'));
-      return;
+    if (payload.accept) {
+      if (!(await ensureNotRedisBanned(clientId))) return;
     }
-
-    const fromClient = clients.get(invite.fromClientId);
-    if (!payload.accept) {
-      if (fromClient) {
-        leavePairWaiting(fromClient.clientId);
-        sendTo(fromClient.clientId, serverMsg.pairInviteDeclined({
-          pairId: invite.pairId,
-          partnerNickname: client.nickname || 'Đối phương',
-          message: `${client.nickname || 'Người ấy'} hiện đang bận nên hẹn bạn dịp khác nhé.`,
-        }));
-      }
-      return;
-    }
-
-    if (!(await ensureNotRedisBanned(clientId))) return;
-    if (clients.get(clientId) !== client) return;
-
-    if (!fromClient || fromClient.ws.readyState !== 1) {
-      sendTo(clientId, serverMsg.error('PAIR_INVITE_EXPIRED', 'Đối phương đã rời phòng hẹn trước đó.'));
-      return;
-    }
-
-    const pair = await connectionManager._loadPair(invite.pairId, { includeHistory: true });
-    if (!pair) {
-      sendTo(clientId, serverMsg.pairRemoved(invite.pairId, 'Kết nối này không còn tồn tại.'));
-      return;
-    }
-
-    if (client.state === 'CHATTING') {
-      sendTo(clientId, serverMsg.error(ERROR_CODES.ALREADY_CHATTING, 'Hãy rời cuộc trò chuyện 1-1 hiện tại trước khi chấp nhận lời mời.'));
-      return;
-    }
-
-    // Nếu người chấp nhận vừa mở Trang chủ chưa kịp bấm join -> tự điền biệt danh cũ của slot
-    if (!client.nickname && pair.slots[invite.toSlot]) {
-      client.nickname = pair.slots[invite.toSlot].nickname;
-      client.avatar = pair.slots[invite.toSlot].avatar || '🦊';
-      client.mood = pair.slots[invite.toSlot].mood || 'ngau_nhien';
-    }
-
-    const clientA = invite.fromSlot === 'A' ? fromClient : client;
-    const clientB = invite.fromSlot === 'A' ? client : fromClient;
-    await startKeptPairChat(pair, clientA, clientB);
+    // ═════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/pairStore.js -> handleInviteRespond()]
+    // Cách xử lý cũ (Chỉ lấy invite trong RAM của 1 server):
+    //   const invite = connectionManager.consumeInvite(payload.inviteId);
+    //   const fromClient = clients.get(invite.fromClientId);
+    //   await startKeptPairChat(pair, clientA, clientB);
+    // Cách xử lý mới: Hỗ trợ chấp nhận lời mời gặp lại xuyên 2 Server qua Redis!
+    // ═════════════════════════════════════════════════════════════════════════
+    return pairCluster.handleInviteRespond(clientId, payload);
   },
 
   [CLIENT_TYPES.PAIR_CANCEL_WAIT](clientId) {
@@ -5854,7 +5461,7 @@ function holdRoomForReconnect(clientId) {
     // Phòng thực sự hết thời gian khôi phục
     cleanupCaroGame(roomId);
     closeEmbedded1v1Game(roomId, { silent: true });
-    connectionManager.cleanupRoomSession(roomId);
+    pairCluster.cleanupRoomSession(roomId);
 
     const result = roomManager.removeClient(clientId);
 
@@ -5965,7 +5572,7 @@ function handleDisconnect(clientId, disconnectedWs = null) {
     // Hủy token của người đã hết thời hạn
     resumeSessionManager.revokeSession(clientId);
     closeEmbedded1v1Game(roomId, { silent: true });
-    connectionManager.cleanupRoomSession(roomId);
+    pairCluster.cleanupRoomSession(roomId);
 
     const result = roomManager.removeClient(clientId);
 
