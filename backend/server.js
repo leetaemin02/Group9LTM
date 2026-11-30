@@ -56,7 +56,8 @@ const Moderation = require('./moderation');
 const RedisManager = require('./redis/redisManager');
 const caroStore = require('./redis/caroStore');
 const ResumeSessionManager = require('./redis/resumeSession');
-const { addViolation, getBanRemaining, instantBan } = require('./redis/violationStore')
+const { addViolation, getBanRemaining, instantBan } = require('./redis/violationStore');
+const { GameRoomClusterBridge } = require('./redis/gameRoomStore');
 
 const { checkContent, maskProfanity, MODERATION_ACTIONS } = require('./contentFilter');
 const { analyzeLinkSafety } = require('./linkSafety');
@@ -792,6 +793,16 @@ const gameRoomManager = new GameRoomManager({
   },
 });
 
+const gameRoomCluster = new GameRoomClusterBridge({
+  gameRoomManager,
+  redisManager,
+  clients,
+  sendTo,
+  serverMsg,
+  moderation,
+  GAME_CATALOG,
+});
+
 const embeddedGameManager = new GameRoomManager({
   maxPlayers: MAX_GAME_ROOM_PLAYERS,
   onBroadcast: (embeddedRoomId, _eventType, payload) => {
@@ -929,6 +940,10 @@ function handleRemoteGroupEvent(event) {
     handleRemoteEmbeddedGameCmd(event);
     return;
   }
+  if (event.kind === 'game_room_rpc') {
+    gameRoomCluster.handleIncomingRpc(event);
+    return;
+  }
   if (event.targetClientId) {
     const c = clients.get(event.targetClientId);
     if (c && c.ws.readyState === 1) {
@@ -1037,6 +1052,7 @@ function handleRemoteEmbeddedGameCmd(event) {
       closeEmbedded1v1Game(chatRoomId, {
         closedByName: payload.closedByName || userProfile?.nickname || null,
         silent: Boolean(payload.silent),
+        skipRemoteRelay: true,
       });
     } else if (room.contextType === 'group' && groupId) {
       if (room.hostId === clientId) {
@@ -1347,58 +1363,39 @@ async function handleGroupTextMessage(clientId, payload) {
 // ─── Tiện ích Phòng Game Nhiều Người Ẩn Danh (2–10 người) ──────────────────
 
 function broadcastToGameRoom(roomId, msgString, excludeClientId = null) {
-  const clientIds = gameRoomManager.getRoomClientIds(roomId);
-  for (const cid of clientIds) {
-    if (excludeClientId && cid === excludeClientId) continue;
-    const c = clients.get(cid);
-    if (c && c.ws.readyState === 1) {
-      c.ws.send(msgString);
-    }
-  }
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> broadcastToRoom()]
+  // Cách xử lý cũ (Chỉ gửi cho các client nằm trong RAM của server hiện tại):
+  //   const clientIds = gameRoomManager.getRoomClientIds(roomId);
+  //   for (const cid of clientIds) {
+  //     if (excludeClientId && cid === excludeClientId) continue;
+  //     const c = clients.get(cid);
+  //     if (c && c.ws.readyState === 1) {
+  //       c.ws.send(msgString);
+  //     }
+  //   }
+  // Cách xử lý mới: Gọi gameRoomCluster.broadcastToRoom() dùng sendTo(cid) để
+  // tự động chuyển tiếp qua Redis Pub/Sub cho cả người chơi ở Server khác (chat2).
+  // ═══════════════════════════════════════════════════════════════════════════
+  return gameRoomCluster.broadcastToRoom(roomId, msgString, excludeClientId);
 }
 
 function leaveGameRoomSession(clientId, { kicked = false, silent = false, reason = null } = {}) {
-  if (!gameRoomManager.isInGameRoom(clientId)) return null;
-
-  const client = clients.get(clientId);
-  const result = gameRoomManager.leaveRoom(clientId, { kicked, reason });
-
-  if (client && client.state === 'GAME_ROOM') {
-    client.state = 'CONNECTED';
-    client.gameRoomId = null;
-  }
-
-  if (!result) return null;
-
-  if (!result.destroyed && result.player) {
-    broadcastToGameRoom(
-      result.roomId,
-      serverMsg.gameRoomPlayerLeft({
-        roomId: result.roomId,
-        clientId,
-        nickname: result.player.nickname,
-        playerCount: result.playerCount,
-        hostId: result.hostId,
-        hostChanged: result.hostChanged,
-        hostNickname: result.hostNickname,
-        kicked,
-        reason,
-      }),
-      clientId
-    );
-  }
-
-  if (!silent && !kicked && client && clients.get(clientId) === client) {
-    sendTo(clientId, serverMsg.gameRoomLeft({
-      roomId: result.roomId,
-      destroyed: result.destroyed,
-      reason: result.destroyed
-        ? 'Mọi người chơi đã rời đi, phòng game đã tự động đóng.'
-        : 'Bạn đã rời khỏi phòng game.',
-    }));
-  }
-
-  return result;
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> leaveRoomSession()]
+  // Cách xử lý cũ (Chỉ xóa phòng trong RAM của server hiện tại):
+  //   if (!gameRoomManager.isInGameRoom(clientId)) return null;
+  //   const client = clients.get(clientId);
+  //   const result = gameRoomManager.leaveRoom(clientId, { kicked, reason });
+  //   if (client && client.state === 'GAME_ROOM') {
+  //     client.state = 'CONNECTED';
+  //     client.gameRoomId = null;
+  //   }
+  //   ... (broadcastToGameRoom & sendTo gameRoomLeft)
+  // Cách xử lý mới: Đồng bộ xóa/cập nhật phòng trên RAM của Redis hoặc gửi RPC
+  // leave sang Server chủ phòng nếu người chơi đang tham gia phòng từ xa.
+  // ═══════════════════════════════════════════════════════════════════════════
+  return gameRoomCluster.leaveRoomSession(clientId, { kicked, silent, reason });
 }
 
 async function applyGameRoomViolationPenalty(clientId, filterResult) {
@@ -1466,7 +1463,7 @@ async function handleGameRoomTextMessage(clientId, payload) {
   const client = clients.get(clientId);
   if (!client || client.state !== 'GAME_ROOM') return;
 
-  const roomId = gameRoomManager.getRoomId(clientId);
+  const roomId = gameRoomCluster.getActiveRoomId(clientId);
   if (!roomId) {
     client.state = 'CONNECTED';
     client.gameRoomId = null;
@@ -1475,7 +1472,7 @@ async function handleGameRoomTextMessage(clientId, payload) {
   }
 
   if (!(await ensureNotGroupBanned(clientId))) return;
-  if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomManager.getRoomId(clientId) !== roomId) return;
+  if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomCluster.getActiveRoomId(clientId) !== roomId) return;
 
   if (!moderation.checkRateLimit(clientId)) {
     sendTo(clientId, serverMsg.error(ERROR_CODES.RATE_LIMITED, 'Bạn gửi tin quá nhanh, vui lòng chờ'));
@@ -1507,7 +1504,7 @@ async function handleGameRoomTextMessage(clientId, payload) {
     reputation = { status: 'unavailable', checkedCount: 0, threatTypes: [], complete: false };
   }
 
-  if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomManager.getRoomId(clientId) !== roomId) return;
+  if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomCluster.getActiveRoomId(clientId) !== roomId) return;
 
   const unsafeScheme = linkSafety.reasons.some((reason) => reason.includes('giao thức không an toàn'));
   const hasLinkSignal = linkSafety.hasLinks || unsafeScheme;
@@ -1535,29 +1532,27 @@ async function handleGameRoomTextMessage(clientId, payload) {
     return;
   }
 
-  const player = gameRoomManager.getPlayer(roomId, clientId);
-  const senderNickname = (player && player.nickname) || client.nickname;
-  const mentions = gameRoomManager.extractRoomMentions(roomId, text);
   const timestamp = new Date().toISOString();
   const messageLinkSafety = hasLinkSignal && (linkSafety.suspicious || reputation.status === 'threat')
     ? reputationWarning
     : null;
 
-  broadcastToGameRoom(
-    roomId,
-    serverMsg.gameRoomMessage({
-      id: uuidv4(),
-      roomId,
-      senderClientId: clientId,
-      senderNickname,
-      senderAvatar: client.avatar || '🦊',
-      text,
-      mentions,
-      timestamp,
-      linkSafety: messageLinkSafety,
-    }),
-    clientId
-  );
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleRoomChatBroadcast()]
+  // Cách xử lý cũ (Chỉ lấy player và broadcast trong RAM của server hiện tại):
+  //   const player = gameRoomManager.getPlayer(roomId, clientId);
+  //   const senderNickname = (player && player.nickname) || client.nickname;
+  //   const mentions = gameRoomManager.extractRoomMentions(roomId, text);
+  //   broadcastToGameRoom(roomId, serverMsg.gameRoomMessage({ ... }), clientId);
+  // Cách xử lý mới: Hỗ trợ gửi tin nhắn & trích xuất @mention xuyên Server qua Redis RPC.
+  // ═══════════════════════════════════════════════════════════════════════════
+  gameRoomCluster.handleRoomChatBroadcast(clientId, 'text', {
+    senderNickname: client.nickname,
+    senderAvatar: client.avatar || '🦊',
+    text,
+    timestamp,
+    linkSafety: messageLinkSafety,
+  });
 
   if (messageLinkSafety) {
     sendTo(clientId, serverMsg.linkWarning(reputationWarning));
@@ -3190,22 +3185,21 @@ const messageHandlers = {
     }
 
     if (client.state === 'GAME_ROOM') {
-      const roomId = gameRoomManager.getRoomId(clientId);
+      const roomId = gameRoomCluster.getActiveRoomId(clientId);
       if (!roomId) return;
       const now = Date.now();
       if (payload.isTyping && now - (client.lastGroupTypingAt || 0) < 900) return;
       client.lastGroupTypingAt = now;
-      const player = gameRoomManager.getPlayer(roomId, clientId);
-      broadcastToGameRoom(
-        roomId,
-        serverMsg.gameRoomTyping({
-          roomId,
-          clientId,
-          nickname: (player && player.nickname) || client.nickname,
-          isTyping: payload.isTyping,
-        }),
-        clientId
-      );
+      // ═════════════════════════════════════════════════════════════════════════
+      // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleRoomChatBroadcast('typing')]
+      // Cách xử lý cũ:
+      //   const player = gameRoomManager.getPlayer(roomId, clientId);
+      //   broadcastToGameRoom(roomId, serverMsg.gameRoomTyping({ ... }), clientId);
+      // ═════════════════════════════════════════════════════════════════════════
+      gameRoomCluster.handleRoomChatBroadcast(clientId, 'typing', {
+        senderNickname: client.nickname,
+        isTyping: payload.isTyping,
+      });
       return;
     }
 
@@ -3272,27 +3266,29 @@ const messageHandlers = {
     }
 
     if (client.state === 'GAME_ROOM') {
-      const roomId = gameRoomManager.getRoomId(clientId);
+      const roomId = gameRoomCluster.getActiveRoomId(clientId);
       if (!roomId) return;
       if (!moderation.checkRateLimit(clientId)) {
         sendTo(clientId, serverMsg.error(ERROR_CODES.RATE_LIMITED, 'Bạn gửi tin nhắn quá nhanh, vui lòng chờ.'));
         return;
       }
       if (!(await ensureNotGroupBanned(clientId))) return;
-      if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomManager.getRoomId(clientId) !== roomId) return;
+      if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomCluster.getActiveRoomId(clientId) !== roomId) return;
 
-      const player = gameRoomManager.getPlayer(roomId, clientId);
-      broadcastToGameRoom(roomId, serverMsg.gameRoomVoice({
-        id: uuidv4(),
-        roomId,
-        senderClientId: clientId,
-        senderNickname: (player && player.nickname) || client.nickname,
+      // ═════════════════════════════════════════════════════════════════════════
+      // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleRoomChatBroadcast('voice')]
+      // Cách xử lý cũ:
+      //   const player = gameRoomManager.getPlayer(roomId, clientId);
+      //   broadcastToGameRoom(roomId, serverMsg.gameRoomVoice({ ... }), clientId);
+      // ═════════════════════════════════════════════════════════════════════════
+      gameRoomCluster.handleRoomChatBroadcast(clientId, 'voice', {
+        senderNickname: client.nickname,
         senderAvatar: client.avatar || '🦊',
         voiceId: payload.voiceId,
         url: payload.url,
         duration: payload.duration,
         timestamp: new Date().toISOString(),
-      }), clientId);
+      });
       return;
     }
 
@@ -3405,28 +3401,30 @@ const messageHandlers = {
     }
 
     if (client.state === 'GAME_ROOM') {
-      const roomId = gameRoomManager.getRoomId(clientId);
+      const roomId = gameRoomCluster.getActiveRoomId(clientId);
       if (!roomId) return;
       if (!moderation.checkRateLimit(clientId)) {
         sendTo(clientId, serverMsg.error(ERROR_CODES.RATE_LIMITED, 'Bạn gửi tin nhắn quá nhanh, vui lòng chờ.'));
         return;
       }
       if (!(await ensureNotGroupBanned(clientId))) return;
-      if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomManager.getRoomId(clientId) !== roomId) return;
+      if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM' || gameRoomCluster.getActiveRoomId(clientId) !== roomId) return;
 
-      const player = gameRoomManager.getPlayer(roomId, clientId);
-      broadcastToGameRoom(roomId, serverMsg.gameRoomMeme({
-        id: uuidv4(),
-        roomId,
-        senderClientId: clientId,
-        senderNickname: (player && player.nickname) || client.nickname,
+      // ═════════════════════════════════════════════════════════════════════════
+      // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleRoomChatBroadcast('meme')]
+      // Cách xử lý cũ:
+      //   const player = gameRoomManager.getPlayer(roomId, clientId);
+      //   broadcastToGameRoom(roomId, serverMsg.gameRoomMeme({ ... }), clientId);
+      // ═════════════════════════════════════════════════════════════════════════
+      gameRoomCluster.handleRoomChatBroadcast(clientId, 'meme', {
+        senderNickname: client.nickname,
         senderAvatar: client.avatar || '🦊',
         url: payload.url,
         title: payload.title,
         memeId: payload.memeId,
         isSticker: Boolean(payload.isSticker),
         timestamp: new Date().toISOString(),
-      }), clientId);
+      });
       return;
     }
 
@@ -3947,7 +3945,8 @@ const messageHandlers = {
       const info = GAME_CATALOG[gameType];
       if (!info) return;
 
-      // Đóng bàn Caro cũ nếu đang mở
+      // Đóng bàn Caro hoặc bàn Minigame 1-1 cũ (nếu đang mở ở node này hoặc node kia)
+      closeEmbedded1v1Game(roomId, { silent: true });
       roomManager.quitGame(roomId);
       if (redisManager.enabled) {
         caroStore.quitGame(redisManager, roomId).catch(() => {});
@@ -4760,35 +4759,22 @@ const messageHandlers = {
 
     let excludeRoomId = payload.excludeRoomId || null;
     if (client.state === 'GAME_ROOM') {
-      excludeRoomId = gameRoomManager.getRoomId(clientId) || excludeRoomId;
+      excludeRoomId = gameRoomCluster.getActiveRoomId(clientId) || excludeRoomId;
       leaveGameRoomSession(clientId, { silent: true });
     }
 
-    const result = gameRoomManager.findOrCreateRoom(client, {
-      gameType: payload.gameType,
-      excludeRoomId,
-    });
-    if (!result.ok) {
-      sendTo(clientId, serverMsg.error(result.code || 'GAME_ROOM_ERROR', result.error));
-      return;
-    }
-
-    client.state = 'GAME_ROOM';
-    client.gameRoomId = result.room.roomId;
-
-    sendTo(clientId, serverMsg.gameRoomJoined(result.room));
-    if (!result.created) {
-      broadcastToGameRoom(
-        result.room.roomId,
-        serverMsg.gameRoomPlayerJoined(
-          result.room.roomId,
-          result.player,
-          result.room.playerCount,
-          result.renamedMembers || []
-        ),
-        clientId
-      );
-    }
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleFindRoom()]
+    // Cách xử lý cũ (Chỉ tìm trong RAM của server hiện tại):
+    //   const result = gameRoomManager.findOrCreateRoom(client, { gameType: payload.gameType, excludeRoomId });
+    //   if (!result.ok) { sendTo(clientId, serverMsg.error(...)); return; }
+    //   client.state = 'GAME_ROOM'; client.gameRoomId = result.room.roomId;
+    //   sendTo(clientId, serverMsg.gameRoomJoined(result.room));
+    //   if (!result.created) broadcastToGameRoom(...);
+    // Cách xử lý mới: Quét danh bạ phòng game trên RAM của Redis (cả chat1 và chat2),
+    // nếu có phòng đang mở ở server kia thì tự động ghép xuyên server qua Redis RPC!
+    // ═══════════════════════════════════════════════════════════════════════════
+    await gameRoomCluster.handleFindRoom(client, payload, excludeRoomId);
   },
 
   async [CLIENT_TYPES.GAME_ROOM_CREATE](clientId, payload) {
@@ -4833,10 +4819,15 @@ const messageHandlers = {
       leaveGameRoomSession(clientId, { silent: true });
     }
 
-    const result = gameRoomManager.createRoom(client, payload);
-    client.state = 'GAME_ROOM';
-    client.gameRoomId = result.room.roomId;
-    sendTo(clientId, serverMsg.gameRoomJoined(result.room));
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleCreateRoom()]
+    // Cách xử lý cũ (Chỉ tạo trong RAM của server hiện tại):
+    //   const result = gameRoomManager.createRoom(client, payload);
+    //   client.state = 'GAME_ROOM'; client.gameRoomId = result.room.roomId;
+    //   sendTo(clientId, serverMsg.gameRoomJoined(result.room));
+    // Cách xử lý mới: Tạo phòng và đồng bộ ngay mã phòng 6 ký tự + metadata lên Redis.
+    // ═══════════════════════════════════════════════════════════════════════════
+    await gameRoomCluster.handleCreateRoom(client, payload);
   },
 
   async [CLIENT_TYPES.GAME_ROOM_JOIN](clientId, payload) {
@@ -4869,45 +4860,47 @@ const messageHandlers = {
       leaveGameRoomSession(clientId, { silent: true });
     }
 
-    const result = gameRoomManager.joinRoom(client, payload);
-    if (!result.ok) {
-      sendTo(clientId, serverMsg.error(result.code || 'GAME_ROOM_ERROR', result.error));
-      return;
-    }
-
-    client.state = 'GAME_ROOM';
-    client.gameRoomId = result.room.roomId;
-    sendTo(clientId, serverMsg.gameRoomJoined(result.room));
-    broadcastToGameRoom(
-      result.room.roomId,
-      serverMsg.gameRoomPlayerJoined(
-        result.room.roomId,
-        result.player,
-        result.room.playerCount,
-        result.renamedMembers || []
-      ),
-      clientId
-    );
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleJoinRoom()]
+    // Cách xử lý cũ (Chỉ tìm theo roomId/roomCode trong RAM cục bộ):
+    //   const result = gameRoomManager.joinRoom(client, payload);
+    //   if (!result.ok) { sendTo(clientId, serverMsg.error(...)); return; }
+    //   client.state = 'GAME_ROOM'; client.gameRoomId = result.room.roomId;
+    //   sendTo(clientId, serverMsg.gameRoomJoined(result.room));
+    //   broadcastToGameRoom(...);
+    // Cách xử lý mới: Nếu phòng nằm ở Server khác trong cụm Redis (ví dụ nhập mã 6 ký tự
+    // của phòng bên chat1 từ tab chat2), tự động định tuyến RPC Join xuyên qua Redis!
+    // ═══════════════════════════════════════════════════════════════════════════
+    await gameRoomCluster.handleJoinRoom(client, payload);
   },
 
   [CLIENT_TYPES.GAME_ROOM_LEAVE](clientId) {
     leaveGameRoomSession(clientId);
   },
 
-  [CLIENT_TYPES.GAME_ROOM_LIST](clientId, payload) {
+  async [CLIENT_TYPES.GAME_ROOM_LIST](clientId, payload) {
     const client = clients.get(clientId);
     if (!client) return;
-    const rooms = gameRoomManager.listRooms(payload);
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> getAllRoomsFromRedis()]
+    // Cách xử lý cũ (Chỉ lấy các phòng trong RAM của 1 server):
+    //   const rooms = gameRoomManager.listRooms(payload);
+    // Cách xử lý mới: Đọc danh sách toàn bộ phòng game đang mở trên mọi Server từ Redis!
+    // ═══════════════════════════════════════════════════════════════════════════
+    const rooms = await gameRoomCluster.getAllRoomsFromRedis(payload);
     sendTo(clientId, serverMsg.gameRoomList(rooms, gameRoomManager.maxPlayers, Object.values(GAME_CATALOG)));
   },
 
   [CLIENT_TYPES.GAME_ROOM_SELECT_GAME](clientId, payload) {
     const client = clients.get(clientId);
     if (!client || client.state !== 'GAME_ROOM') return;
-    const res = gameRoomManager.selectGame(clientId, payload.gameType);
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('GAME_ROOM_ERROR', res.error));
-    }
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleSelectGame()]
+    // Cách xử lý cũ:
+    //   const res = gameRoomManager.selectGame(clientId, payload.gameType);
+    //   if (!res.ok) sendTo(clientId, serverMsg.error('GAME_ROOM_ERROR', res.error));
+    // ═══════════════════════════════════════════════════════════════════════════
+    gameRoomCluster.handleSelectGame(clientId, payload.gameType);
   },
 
   async [CLIENT_TYPES.GAME_ROOM_START](clientId) {
@@ -4916,10 +4909,13 @@ const messageHandlers = {
     if (!(await ensureNotGroupBanned(clientId))) return;
     if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM') return;
 
-    const res = gameRoomManager.startGame(clientId);
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('GAME_ROOM_ERROR', res.error));
-    }
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleStartGame()]
+    // Cách xử lý cũ:
+    //   const res = gameRoomManager.startGame(clientId);
+    //   if (!res.ok) sendTo(clientId, serverMsg.error('GAME_ROOM_ERROR', res.error));
+    // ═══════════════════════════════════════════════════════════════════════════
+    gameRoomCluster.handleStartGame(clientId);
   },
 
   async [CLIENT_TYPES.GAME_ROOM_ACTION](clientId, payload) {
@@ -4929,10 +4925,13 @@ const messageHandlers = {
     if (!(await ensureNotGroupBanned(clientId))) return;
     if (clients.get(clientId) !== client || client.state !== 'GAME_ROOM') return;
 
-    const res = gameRoomManager.handleAction(clientId, payload, { receivedAt });
-    if (!res.ok) {
-      sendTo(clientId, serverMsg.error('GAME_ROOM_ACTION_ERROR', res.error));
-    }
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleGameAction()]
+    // Cách xử lý cũ:
+    //   const res = gameRoomManager.handleAction(clientId, payload, { receivedAt });
+    //   if (!res.ok) sendTo(clientId, serverMsg.error('GAME_ROOM_ACTION_ERROR', res.error));
+    // ═══════════════════════════════════════════════════════════════════════════
+    gameRoomCluster.handleGameAction(clientId, payload, receivedAt);
   },
 
   [CLIENT_TYPES.GAME_ROOM_REPORT](clientId, payload) {
@@ -4941,24 +4940,14 @@ const messageHandlers = {
       sendTo(clientId, serverMsg.error(ERROR_CODES.NOT_IN_ROOM, 'Bạn chưa ở trong phòng game để báo cáo.'));
       return;
     }
-    const roomId = gameRoomManager.getRoomId(clientId);
-    if (!roomId || payload.targetClientId === clientId) return;
-
-    const target = gameRoomManager.getPlayer(roomId, payload.targetClientId);
-    if (!target) {
-      sendTo(clientId, serverMsg.error('MEMBER_NOT_FOUND', 'Người chơi này không còn trong phòng game.'));
-      return;
-    }
-
-    moderation.addReport(
-      client,
-      { clientId: target.clientId, deviceId: target.memberKey },
-      `[GameRoom ${roomId}] ${payload.reason}`
-    );
-    if (redisManager.isConnected) {
-      redisManager.addBlock(client.deviceId || clientId, target.memberKey || target.clientId, 300);
-    }
-    sendTo(clientId, serverMsg.reported());
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/gameRoomStore.js -> handleReport()]
+    // Cách xử lý cũ:
+    //   const roomId = gameRoomManager.getRoomId(clientId);
+    //   const target = gameRoomManager.getPlayer(roomId, payload.targetClientId);
+    //   moderation.addReport(...); sendTo(clientId, serverMsg.reported());
+    // ═══════════════════════════════════════════════════════════════════════════
+    gameRoomCluster.handleReport(client, payload);
   },
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -5947,7 +5936,7 @@ function handleDisconnect(clientId, disconnectedWs = null) {
   }
 
   // Nếu đang ở trong phòng game nhiều người → rời phòng (tự chuyển Host / tự hủy nếu trống)
-  if (gameRoomManager.isInGameRoom(clientId)) {
+  if (gameRoomCluster.isClientInAnyGameRoom(clientId)) {
     leaveGameRoomSession(clientId, { silent: true, reason: 'ngắt kết nối' });
   }
 
