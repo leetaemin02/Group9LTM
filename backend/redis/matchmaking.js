@@ -99,13 +99,17 @@ local function choose(source, sourceTimedOut)
       clientId = source.clientId,
       nickname = source.nickname,
       interests = source.interests,
-      mood = source.mood
+      mood = source.mood,
+      deviceId = source.deviceId,
+      avatar = source.avatar
     },
     entry2 = {
       clientId = selected.entry.clientId,
       nickname = selected.entry.nickname,
       interests = selected.entry.interests,
-      mood = selected.entry.mood
+      mood = selected.entry.mood,
+      deviceId = selected.entry.deviceId,
+      avatar = selected.entry.avatar
     },
     commonInterests = selected.common
   })

@@ -56,9 +56,10 @@ class Matchmaker {
    * @param {string} [mood='ngau_nhien']
    * @param {string} [clientIp=null]
    * @param {string} [deviceId=null]
+   * @param {string} [avatar='🦊']
    * @returns {boolean|Promise<boolean>} true nếu thao tác thêm thành công
    */
-  enqueue(clientId, nickname, interests, mood = 'ngau_nhien', clientIp = null, deviceId = null) {
+  enqueue(clientId, nickname, interests, mood = 'ngau_nhien', clientIp = null, deviceId = null, avatar = '🦊') {
     const entry = {
       clientId,
       nickname,
@@ -66,6 +67,7 @@ class Matchmaker {
       mood: mood || 'ngau_nhien',
       clientIp: clientIp || null,
       deviceId: deviceId || null,
+      avatar: avatar || '🦊',
       joinedAt: Date.now(),
     };
 

@@ -1,10 +1,13 @@
 const Redis = require("ioredis");
 
 const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+const USE_REDIS = process.env.USE_REDIS === "true";
 
-//redis dung doc va ghi du lieu
+// Cấu hình chung: khi chưa bật USE_REDIS=true thì để lazyConnect=true
+// để tránh tự động mở kết nối ngầm gây báo lỗi ECONNREFUSED khi chạy chế độ In-Memory.
+const baseOptions = {
+  lazyConnect: !USE_REDIS,
 
-const redis = new Redis(REDIS_URL, {
   // Không giữ lệnh trong hàng đợi khi Redis chưa sẵn sàng
   enableOfflineQueue: false,
 
@@ -27,14 +30,16 @@ const redis = new Redis(REDIS_URL, {
 
     return delay;
   }
-});
+};
 
+// redis dùng đọc và ghi dữ liệu
+const redis = new Redis(REDIS_URL, baseOptions);
 
-//redis dung publish ghi su kien
-const publisher = new Redis(REDIS_URL);
+// redis dùng publish ghi sự kiện
+const publisher = new Redis(REDIS_URL, baseOptions);
 
-//redis dung subscribe su kien
-const subscriber = new Redis(REDIS_URL);
+// redis dùng subscribe sự kiện
+const subscriber = new Redis(REDIS_URL, baseOptions);
 
 const clients = {
     redis,
@@ -54,7 +59,17 @@ for (const [name, client] of Object.entries(clients)) {
 
 async function closeRedis() {
     await Promise.all(
-        Object.values(clients).map((client) => client.quit())
+        Object.values(clients).map(async (client) => {
+            if (client.status === "ready" || client.status === "connecting" || client.status === "connect") {
+                try {
+                    await client.quit();
+                } catch {
+                    client.disconnect();
+                }
+            } else {
+                client.disconnect();
+            }
+        })
     );
 }
 

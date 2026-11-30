@@ -2,10 +2,10 @@
 .idea
 .vscode
 **/node_modules
-.env
-.env.*
-!.env.example
-!.env.docker.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.docker.example
 tests
 docs
 *.md

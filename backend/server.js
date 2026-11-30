@@ -2130,19 +2130,21 @@ function handleMatchFound(entry1, entry2, commonInterests, sharedRoomId = null) 
     sharedRoomId
   );
   const createdRoom = roomManager.getRoom(roomId);
+  const avatar1 = (client1 && client1.avatar) || entry1.avatar || '🦊';
+  const avatar2 = (client2 && client2.avatar) || entry2.avatar || '🦊';
   if (createdRoom) {
     createdRoom.participantProfiles = new Map([
       [entry1.clientId, {
         clientId: entry1.clientId,
-        deviceId: entry1.deviceId || entry1.clientId,
+        deviceId: (client1 && client1.deviceId) || entry1.deviceId || entry1.clientId,
         nickname: (client1 && client1.nickname) || entry1.nickname || 'Bạn chat',
-        avatar: (client1 && client1.avatar) || '👤',
+        avatar: avatar1,
       }],
       [entry2.clientId, {
         clientId: entry2.clientId,
-        deviceId: entry2.deviceId || entry2.clientId,
+        deviceId: (client2 && client2.deviceId) || entry2.deviceId || entry2.clientId,
         nickname: (client2 && client2.nickname) || entry2.nickname || 'Bạn chat',
-        avatar: (client2 && client2.avatar) || '👤',
+        avatar: avatar2,
       }],
     ]);
   }
@@ -2178,12 +2180,12 @@ function handleMatchFound(entry1, entry2, commonInterests, sharedRoomId = null) 
   // Mỗi server instance chỉ gửi phản hồi cho kết nối WebSocket mà nó đang quản lý.
   if (client1) {
     sendTo(entry1.clientId, serverMsg.matchFound(entry2.nickname, commonInterests, entry2.mood, false, {
-      partnerAvatar: (client2 && client2.avatar) || '👤',
+      partnerAvatar: avatar2,
     }));
   }
   if (client2) {
     sendTo(entry2.clientId, serverMsg.matchFound(entry1.nickname, commonInterests, entry1.mood, false, {
-      partnerAvatar: (client1 && client1.avatar) || '👤',
+      partnerAvatar: avatar1,
     }));
   }
 
@@ -2433,26 +2435,32 @@ async function handleResumeSession(temporaryId, payload) {
       return;
     }
 
-    // 4. Kiểm tra Redis Ban, giới hạn chờ 2 giây
-    let timeoutId;
+    // 4. Kiểm tra trạng thái cấm (Redis Ban khi bật USE_REDIS, hoặc In-Memory Ban khi chạy đơn instance)
+    let remainingBan = 0;
 
-    let remainingBan;
-
-    try {
-      remainingBan = await Promise.race([
-        getBanRemaining(oldClient.deviceId),
-        new Promise((_, reject) => {
-          timeoutId = setTimeout(() => {
-            reject(new Error('REDIS_TIMEOUT'));
-          }, 2000);
-        })
-      ]);
-    } catch (error) {
-      console.error('[Resume] Redis Ban:', error.message);
-      rejectResume('Hệ thống an toàn đang gián đoạn.');
-      return;
-    } finally {
-      clearTimeout(timeoutId);
+    if (redisManager.enabled) {
+      let timeoutId;
+      try {
+        remainingBan = await Promise.race([
+          getBanRemaining(oldClient.deviceId),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => {
+              reject(new Error('REDIS_TIMEOUT'));
+            }, 2000);
+          })
+        ]);
+      } catch (error) {
+        console.error('[Resume] Redis Ban:', error.message);
+        rejectResume('Hệ thống an toàn đang gián đoạn.');
+        return;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    } else {
+      const localBan = moderation.isBanned(oldId, oldClient.clientIp);
+      if (localBan && localBan.banned) {
+        remainingBan = localBan.remainingSec;
+      }
     }
 
     if (remainingBan > 0) {
@@ -2701,7 +2709,7 @@ const messageHandlers = {
       }
     }, 10_000);
 
-    await matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId);
+    await matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId, client.avatar);
   },
 
   // ── start_solo (chủ động tâm sự hoặc chơi game với Bot Lumi) ─────────────
@@ -2814,46 +2822,56 @@ const messageHandlers = {
       // ════════ TẦNG 3: Xúc phạm danh dự / Gạ tình 18+ -> Cảnh cáo 3 lần mới ban ════════
 
       else if (filterResult.action === MODERATION_ACTIONS.STRIKE_BAN) {
+        let banExpiresAt;
 
-        // Bước 1: Ghi nhận vi phạm trong Redis
-        let result;
+        if (redisManager.enabled) {
+          // Bước 1: Ghi nhận vi phạm trong Redis
+          let result;
+          try {
+            result = await addViolation(client.deviceId);
+          } catch (error) {
+            console.error(
+              '[Redis Violation] Không thể ghi nhận vi phạm:',
+              error.message
+            );
+            sendTo(clientId, serverMsg.error(
+              'MODERATION_UNAVAILABLE',
+              'Hệ thống kiểm duyệt đang gián đoạn. Tin nhắn chưa được gửi.'
+            ));
+            return;
+          }
 
-        try {
-          result = await addViolation(client.deviceId);
-        } catch (error) {
-          console.error(
-            '[Redis Violation] Không thể ghi nhận vi phạm:',
-            error.message
+          // Bước 2: Chưa đủ 3 lần → cảnh cáo
+          if (!result.banned) {
+            sendTo(clientId, serverMsg.error(
+              'VIOLATION_WARNING',
+              `Cảnh báo (${result.count}/3): Tin nhắn vi phạm ` +
+              `tiêu chuẩn cộng đồng (${filterResult.category}). ` +
+              `Đủ 3 lần trong 3 giờ sẽ bị cấm 10 phút!`
+            ));
+            return;
+          }
+
+          // Bước 3: Đã đủ 3 lỗi → Redis đã tạo ban và xóa lỗi
+          console.warn(
+            `[Server] Redis ban: ${client.nickname} (${clientId})`
           );
-
-          sendTo(clientId, serverMsg.error(
-            'MODERATION_UNAVAILABLE',
-            'Hệ thống kiểm duyệt đang gián đoạn. Tin nhắn chưa được gửi.'
-          ));
-
-          return;
+          banExpiresAt = Date.now() + result.remainingBan * 1000;
+        } else {
+          // Chế độ In-Memory (USE_REDIS=false)
+          client.warningCount = (client.warningCount || 0) + 1;
+          if (client.warningCount < 3) {
+            sendTo(clientId, serverMsg.error(
+              'VIOLATION_WARNING',
+              `Cảnh báo (${client.warningCount}/3): Tin nhắn vi phạm ` +
+              `tiêu chuẩn cộng đồng (${filterResult.category}). ` +
+              `Đủ 3 lần sẽ bị cấm 10 phút!`
+            ));
+            return;
+          }
+          client.warningCount = 0;
+          banExpiresAt = moderation.ban(clientId, client.clientIp, 'Vi phạm tiêu chuẩn cộng đồng 3 lần');
         }
-
-
-        // Bước 2: Chưa đủ 3 lần → cảnh cáo
-        if (!result.banned) {
-          sendTo(clientId, serverMsg.error(
-            'VIOLATION_WARNING',
-            `Cảnh báo (${result.count}/3): Tin nhắn vi phạm ` +
-            `tiêu chuẩn cộng đồng (${filterResult.category}). ` +
-            `Đủ 3 lần trong 3 giờ sẽ bị cấm 10 phút!`
-          ));
-
-          return;
-        }
-
-        // Bước 3: Đã đủ 3 lỗi → Redis đã tạo ban và xóa lỗi
-        console.warn(
-          `[Server] Redis ban: ${client.nickname} (${clientId})`
-        );
-
-        // Thời điểm ban hết hạn, dùng cho phản hồi WebSocket
-        const banExpiresAt = Date.now() + result.remainingBan * 1000;
 
         // Bước 4: Thông báo cho người đang chat cùng
         const partnerId = roomManager.getPartnerId(clientId);
@@ -2867,6 +2885,7 @@ const messageHandlers = {
 
           const partner = clients.get(partnerId);
           if (partner) {
+            moderation.addPermanentBlock(partner, client);
             partner.state = 'CONNECTED';
           }
         }
@@ -2895,28 +2914,27 @@ const messageHandlers = {
       else if (filterResult.action === MODERATION_ACTIONS.INSTANT_BAN) {
         console.warn(`[Server] 🚫 Vi phạm nghiêm trọng: ${client.nickname} (${clientId}) - ${filterResult.reason}`);
 
+        let banExpiresAt;
 
-        let banResult;
-
-        try {
-          banResult = await instantBan(client.deviceId);
-        } catch (error) {
-          console.error(
-            '[Redis Ban] Không thể ghi nhận ban tức thì:',
-            error.message
-          );
-
-          sendTo(clientId, serverMsg.error(
-            'MODERATION_UNAVAILABLE',
-            'Hệ thống kiểm duyệt đang gián đoạn. Tin nhắn chưa được gửi.'
-          ));
-
-          return;
+        if (redisManager.enabled) {
+          let banResult;
+          try {
+            banResult = await instantBan(client.deviceId);
+          } catch (error) {
+            console.error(
+              '[Redis Ban] Không thể ghi nhận ban tức thì:',
+              error.message
+            );
+            sendTo(clientId, serverMsg.error(
+              'MODERATION_UNAVAILABLE',
+              'Hệ thống kiểm duyệt đang gián đoạn. Tin nhắn chưa được gửi.'
+            ));
+            return;
+          }
+          banExpiresAt = Date.now() + banResult.remainingBan * 1000;
+        } else {
+          banExpiresAt = moderation.ban(clientId, client.clientIp, filterResult.reason);
         }
-
-        const banExpiresAt =
-          Date.now() + banResult.remainingBan * 1000;
-
 
         const partnerId = roomManager.getPartnerId(clientId);
         if (partnerId) {
@@ -3533,7 +3551,7 @@ const messageHandlers = {
         }
       }, 10_000);
 
-      matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId);
+      matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId, client.avatar);
       return;
     }
 
@@ -3574,7 +3592,7 @@ const messageHandlers = {
       }
     }, 10_000);
 
-    matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId);
+    matchmaker.enqueue(clientId, client.nickname, client.interests, client.mood, client.clientIp, client.deviceId, client.avatar);
 
     console.log(`[Server] Skip: ${client.nickname} (${clientId})`);
   },
@@ -3721,7 +3739,8 @@ const messageHandlers = {
       client.interests,
       client.mood,
       client.clientIp,
-      client.deviceId
+      client.deviceId,
+      client.avatar
     );
   },
 
