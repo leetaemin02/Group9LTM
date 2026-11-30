@@ -1,0 +1,8 @@
+
+FROM nginx:1.27-alpine
+
+# Nginx tự thay biến môi trường Render
+# vào file cấu hình khi container khởi động
+COPY nginx/nginx.render.conf.template /etc/nginx/templates/default.conf.template
+
+EXPOSE 10000

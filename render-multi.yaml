@@ -1,0 +1,89 @@
+
+# Render Blueprint - ChatMatch Multi Server
+services:
+  # NGINX - Public Web Service
+  - type: web
+    name: group9ltm-multi-nginx
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile.nginx
+    dockerContext: .
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: "10000"
+
+      - key: CHAT1_HOSTPORT
+        fromService:
+          type: pserv
+          name: group9ltm-multi-chat1
+          property: hostport
+
+      - key: CHAT2_HOSTPORT
+        fromService:
+          type: pserv
+          name: group9ltm-multi-chat2
+          property: hostport
+
+  # BACKEND 1
+  - type: pserv
+    name: group9ltm-multi-chat1
+    runtime: docker
+    plan: starter
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    envVars: &backendEnv
+      - key: PORT
+        value: "3001"
+      - key: USE_REDIS
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: group9ltm-multi-redis
+          property: connectionString
+
+      - key: AZURE_STORAGE_ACCOUNT_NAME
+        value: chatmatchfiles2026
+      - key: AZURE_STORAGE_CONTAINER_NAME
+        value: chat-attachments
+      - key: AZURE_CLIENT_ID
+        sync: false
+      - key: AZURE_TENANT_ID
+        sync: false
+      - key: AZURE_CLIENT_SECRET
+        sync: false
+      - key: ATTACHMENT_TOKEN_SECRET
+        sync: false
+      - key: GOOGLE_SAFE_BROWSING_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: XAI_API_KEY
+        sync: false
+      - key: SKIP_MALWARE_SCAN
+        value: "true"
+
+  # BACKEND 2
+  - type: pserv
+    name: group9ltm-multi-chat2
+    runtime: docker
+    plan: starter
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    envVars: *backendEnv
+
+  # SHARED REDIS
+  - type: keyvalue
+    name: group9ltm-multi-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction

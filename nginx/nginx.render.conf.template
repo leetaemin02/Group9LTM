@@ -1,0 +1,45 @@
+
+# NGINX LOAD BALANCER - RENDER
+
+upstream chatmatch {
+    zone chatmatch_zone 64k;
+
+    # Least Connections
+    least_conn;
+
+    server ${CHAT1_HOSTPORT};
+    server ${CHAT2_HOSTPORT};
+}
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 10000;
+
+    client_max_body_size 55m;
+
+    location / {
+        proxy_pass http://chatmatch;
+
+        proxy_http_version 1.1;
+
+        proxy_request_buffering off;
+
+        # WebSocket support
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header Host $http_host;
+
+        # Proxy headers
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Long-lived WebSocket connections
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
