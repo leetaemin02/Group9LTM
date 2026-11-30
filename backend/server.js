@@ -59,6 +59,7 @@ const ResumeSessionManager = require('./redis/resumeSession');
 const { addViolation, getBanRemaining, instantBan } = require('./redis/violationStore');
 const { GameRoomClusterBridge } = require('./redis/gameRoomStore');
 const { PairClusterBridge } = require('./redis/pairStore');
+const { MediaClusterBridge, resolveSharedLocalAttachmentSecret } = require('./redis/mediaStore');
 
 const { checkContent, maskProfanity, MODERATION_ACTIONS } = require('./contentFilter');
 const { analyzeLinkSafety } = require('./linkSafety');
@@ -111,10 +112,11 @@ function isHttpsRequest(req) {
   }
   return false;
 }
+const localAttachmentTokenSecret = resolveSharedLocalAttachmentSecret();
 const azureAttachmentStorage = createAttachmentStorage();
 const attachmentStorage = azureAttachmentStorage.enabled
   ? azureAttachmentStorage
-  : createLocalAttachmentStorage();
+  : createLocalAttachmentStorage({ tokenSecret: localAttachmentTokenSecret });
 const pendingAttachmentCompletions = new Set();
 const completedAttachmentTickets = new Map();
 const configuredMaxConcurrentAttachmentUploads = Number(process.env.MAX_CONCURRENT_ATTACHMENT_UPLOADS);
@@ -308,7 +310,12 @@ async function handleAttachmentUploadRequest(req, res, uploadId) {
 
   activeAttachmentUploads += 1;
   attachmentStorage.upload(uploadId, match[1], req)
-    .then((result) => writeJsonResponse(res, 201, result, req))
+    .then(async (result) => {
+      if (redisManager.enabled && attachmentStorage.mode === 'local') {
+        await mediaCluster.saveLocalAttachmentToRedis(uploadId, attachmentStorage);
+      }
+      writeJsonResponse(res, 201, result, req);
+    })
     .catch((error) => {
       if (!req.complete) req.resume();
       const statusCode = error instanceof AttachmentError ? error.statusCode : 500;
@@ -327,14 +334,19 @@ async function handleAttachmentUploadRequest(req, res, uploadId) {
     });
 }
 
-function handleLocalAttachmentGetRequest(req, res, uploadId, requestUrl) {
+async function handleLocalAttachmentGetRequest(req, res, uploadId, requestUrl) {
   if (attachmentStorage.mode !== 'local' || typeof attachmentStorage.getFile !== 'function') {
     writeJsonResponse(res, 404, { error: 'Không tìm thấy tệp.' }, req);
     return;
   }
   const exp = requestUrl.searchParams.get('exp');
   const sig = requestUrl.searchParams.get('sig');
-  const item = attachmentStorage.getFile(uploadId, exp, sig);
+  // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/mediaStore.js -> MediaClusterBridge.getLocalAttachment]
+  // Trước đây đọc trực tiếp attachmentStorage.getFile(uploadId, exp, sig) từ RAM local,
+  // nên nếu user A upload lên chat1 mà user B tải ở chat2 sẽ bị 404.
+  // Nay mediaCluster sẽ kiểm tra RAM trước, nếu thiếu và USE_REDIS=true thì fallback đọc từ Redis & verify HMAC chữ ký chung:
+  // const item = attachmentStorage.getFile(uploadId, exp, sig);
+  const item = await mediaCluster.getLocalAttachment(uploadId, exp, sig, attachmentStorage);
   if (!item) {
     writeJsonResponse(res, 404, { error: 'Liên kết tải tệp không hợp lệ hoặc đã hết hạn.' }, req);
     return;
@@ -355,52 +367,29 @@ const MAX_VOICE_STORAGE_ITEMS = 200;
 const MAX_VOICE_TOTAL_BYTES = 100 * 1024 * 1024; // Tổng RAM tối đa 100MB cho voice in-memory
 const VOICE_TTL_MS = 60 * 60 * 1000; // 1 giờ
 
-const VOICE_REDIS_TTL = 3600;
-
-function voiceKey(voiceId) {
-  return `chat:voice:${voiceId}`;
-}
-
-async function saveVoiceRedis(voiceId, buffer, mimeType) {
-  if (!redisManager.isConnected || !redisManager.pubClient) {
-    throw new Error('Redis chưa sẵn sàng');
-  }
-
-  const data = Buffer.concat([
-    Buffer.from(mimeType + '\n'),
-    buffer
-  ]);
-
-  await redisManager.pubClient.set(
-    voiceKey(voiceId),
-    data,
-    'EX',
-    VOICE_REDIS_TTL
-  );
-}
-
-async function getVoiceRedis(voiceId) {
-  if (!redisManager.isConnected || !redisManager.pubClient) {
-    throw new Error('Redis chưa sẵn sàng');
-  }
-
-  const data = await redisManager.pubClient.getBuffer(
-    voiceKey(voiceId)
-  );
-
-  if (!data) return null;
-
-  const separator = data.indexOf(10);
-
-  if (separator < 0) {
-    throw new Error('Dữ liệu Voice bị lỗi');
-  }
-
-  return {
-    mimeType: data.subarray(0, separator).toString(),
-    buffer: data.subarray(separator + 1)
-  };
-}
+// [NOTE - ĐÃ CHUYỂN SANG: backend/redis/mediaStore.js -> MediaClusterBridge.saveVoiceRedis / getVoiceRedis]
+// Trước đây logic lưu và đọc voice từ Redis nằm trực tiếp trong server.js:
+// const VOICE_REDIS_TTL = 3600;
+// function voiceKey(voiceId) {
+//   return `chat:voice:${voiceId}`;
+// }
+// async function saveVoiceRedis(voiceId, buffer, mimeType) {
+//   if (!redisManager.isConnected || !redisManager.pubClient) {
+//     throw new Error('Redis chưa sẵn sàng');
+//   }
+//   const data = Buffer.concat([Buffer.from(mimeType + '\n'), buffer]);
+//   await redisManager.pubClient.set(voiceKey(voiceId), data, 'EX', VOICE_REDIS_TTL);
+// }
+// async function getVoiceRedis(voiceId) {
+//   if (!redisManager.isConnected || !redisManager.pubClient) {
+//     throw new Error('Redis chưa sẵn sàng');
+//   }
+//   const data = await redisManager.pubClient.getBuffer(voiceKey(voiceId));
+//   if (!data) return null;
+//   const separator = data.indexOf(10);
+//   if (separator < 0) throw new Error('Dữ liệu Voice bị lỗi');
+//   return { mimeType: data.subarray(0, separator).toString(), buffer: data.subarray(separator + 1) };
+// }
 
 const MAX_VOICE_BYTES = 3 * 1024 * 1024; // 3MB tối đa cho 1 đoạn ghi âm
 
@@ -517,7 +506,7 @@ function handleVoiceUploadRequest(req, res) {
 
     try {
       if (redisManager.enabled) {
-        await saveVoiceRedis(voiceId, buffer, mimeType);
+        await mediaCluster.saveVoiceRedis(voiceId, buffer, mimeType);
       } else {
         pruneVoiceStorage(buffer.length);
 
@@ -565,7 +554,7 @@ function handleVoiceUploadRequest(req, res) {
 async function handleVoiceGetRequest(req, res, voiceId) {
   try {
     const item = redisManager.enabled
-      ? await getVoiceRedis(voiceId)
+      ? await mediaCluster.getVoiceRedis(voiceId)
       : voiceStorage.get(voiceId);
 
     if (!item) {
@@ -771,6 +760,11 @@ const redisManager = new RedisManager({
   onOnlineCount: (count) => {
     broadcastOnlineCount(count);
   },
+});
+
+const mediaCluster = new MediaClusterBridge({
+  redisManager,
+  attachmentTokenSecret: localAttachmentTokenSecret,
 });
 
 const groupManager = new GroupManager({
@@ -2874,7 +2868,13 @@ const messageHandlers = {
     pendingAttachmentCompletions.add(claims.uploadId);
 
     try {
-      const attachment = await attachmentStorage.completeUpload(clientId, payload.ticket);
+      // [NOTE - ĐÃ CHUYỂN SANG: backend/redis/mediaStore.js -> MediaClusterBridge.completeLocalUpload]
+      // Trước đây gọi thẳng attachmentStorage.completeUpload(clientId, payload.ticket) nên khi mode === 'local'
+      // và USE_REDIS=true, server nhận ATTACHMENT_SEND có thể khác server đã nhận HTTP PUT /api/attachments/:id:
+      // const attachment = await attachmentStorage.completeUpload(clientId, payload.ticket);
+      const attachment = attachmentStorage.mode === 'local'
+        ? await mediaCluster.completeLocalUpload(clientId, payload.ticket, attachmentStorage)
+        : await attachmentStorage.completeUpload(clientId, payload.ticket);
       completedAttachmentTickets.set(claims.uploadId, claims.expiresAt);
       if (completedAttachmentTickets.size > 10_000) {
         const oldestTicketId = completedAttachmentTickets.keys().next().value;
